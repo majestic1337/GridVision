@@ -49,7 +49,3 @@ enrichment:
   caption_model: "gemini-2.0-flash"
   timeout: 15
   max_retries: 3
-
-image_embeddings:
-  enabled: false
-  model: "clip-ViT-B-32"
