@@ -15,10 +15,15 @@ from qdrant_client.models import Distance, VectorParams, PointStruct
 
 from config.constants import (
     DEFAULT_ASSET_COLLECTION,
+    DEFAULT_IMAGE_MODEL,
     DEFAULT_QDRANT_URL,
     INDEXER_DEFAULT_BATCH_SIZE,
     QDRANT_TIMEOUT_SECONDS,
 )
+try:
+    from .embedders import ImageEmbedder
+except ImportError:  # supports `python index/assets_indexer.py`
+    from embedders import ImageEmbedder
 
 logger = logging.getLogger("GridVision_AssetIndexer")
 
@@ -33,6 +38,9 @@ class AssetIndexerConfig:
     chunks_file: Path
     docs_file: Path
     recreate: bool = False
+    image_model: str = DEFAULT_IMAGE_MODEL
+    root_dir: Path = Path(".")
+    recompute_embeddings: bool = False
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -100,7 +108,22 @@ def ensure_collection(client: QdrantClient, collection: str, dim: int, recreate:
     )
 
 
-def index_assets(cfg: AssetIndexerConfig) -> None:
+def _resolve_asset_path(file_path: Any, cfg: AssetIndexerConfig) -> Path:
+    path = Path(str(file_path))
+    if path.is_absolute():
+        return path
+    candidate = cfg.root_dir / path
+    if candidate.exists():
+        return candidate
+    return cfg.assets_manifest.parent / path
+
+
+def index_assets(
+    cfg: AssetIndexerConfig,
+    *,
+    client: Optional[QdrantClient] = None,
+    embedder: Optional[ImageEmbedder] = None,
+) -> None:
     if not cfg.assets_manifest.exists():
         raise FileNotFoundError(f"assets_manifest.json not found: {cfg.assets_manifest}")
 
@@ -111,32 +134,49 @@ def index_assets(cfg: AssetIndexerConfig) -> None:
     caption_map = load_caption_map(cfg.chunks_file)
     docs_map = load_docs_map(cfg.docs_file)
 
-    # determine vector dim
-    dim = None
-    for item in assets:
-        emb = item.get("embedding")
-        if emb:
-            dim = len(emb)
-            break
-    if dim is None:
-        raise RuntimeError("No embeddings found in assets_manifest.json. Run --embed-assets first.")
-
-    client = QdrantClient(
-        url=cfg.qdrant_url,
-        api_key=cfg.qdrant_api_key,
-        timeout=QDRANT_TIMEOUT_SECONDS,
-    )
-    ensure_collection(client, cfg.collection, dim=dim, recreate=cfg.recreate)
+    if client is None:
+        client = QdrantClient(
+            url=cfg.qdrant_url,
+            api_key=cfg.qdrant_api_key,
+            timeout=QDRANT_TIMEOUT_SECONDS,
+        )
 
     batch: List[PointStruct] = []
     total = 0
+    dim = None
+    collection_ready = False
     for item in assets:
         emb = item.get("embedding")
+        embedding_model = item.get("embedding_model")
+        if cfg.recompute_embeddings or not emb:
+            if embedder is None:
+                embedder = ImageEmbedder(model_name=cfg.image_model)
+            file_path = item.get("file_path")
+            if not file_path:
+                logger.warning("Skipping asset without file_path: %s", item.get("asset_id"))
+                continue
+            resolved_path = _resolve_asset_path(file_path, cfg)
+            emb = embedder.encode(resolved_path)
+            embedding_model = embedder.model_name
+            if not emb:
+                logger.warning("Skipping asset with unavailable embedding: %s", resolved_path)
+                continue
         if not emb:
             continue
         asset_id = str(item.get("asset_id", ""))
         if not asset_id:
             continue
+
+        if dim is None:
+            dim = len(emb)
+        elif len(emb) != dim:
+            raise ValueError(
+                f"Asset embedding dimension mismatch for {asset_id}: "
+                f"expected {dim}, got {len(emb)}"
+            )
+        if not collection_ready:
+            ensure_collection(client, cfg.collection, dim=dim, recreate=cfg.recreate)
+            collection_ready = True
 
         element_id = item.get("element_id")
         doc_id = item.get("doc_id")
@@ -155,7 +195,8 @@ def index_assets(cfg: AssetIndexerConfig) -> None:
             "type": item.get("type"),
             "caption": cap_meta.get("caption"),
             "caption_chunk_id": cap_meta.get("caption_chunk_id"),
-            "embedding_model": item.get("embedding_model"),
+            "embedding_model": embedding_model,
+            "generation_id": item.get("generation_id"),
         }
 
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"gridvision:asset:{asset_id}"))
@@ -175,6 +216,9 @@ def index_assets(cfg: AssetIndexerConfig) -> None:
         client.upsert(collection_name=cfg.collection, points=batch, wait=True)
         total += len(batch)
 
+    if not collection_ready:
+        raise RuntimeError("No usable asset embeddings or image files found in assets_manifest.json")
+
     logger.info("Asset indexing done. Upserted points: %d", total)
 
 
@@ -188,6 +232,13 @@ def parse_args() -> AssetIndexerConfig:
     p.add_argument("--api-key", default=os.getenv("QDRANT_API_KEY"))
     p.add_argument("--batch", type=int, default=INDEXER_DEFAULT_BATCH_SIZE)
     p.add_argument("--recreate", action="store_true", help="Delete and recreate collection.")
+    p.add_argument("--image-model", default=os.getenv("GV_IMAGE_MODEL", DEFAULT_IMAGE_MODEL))
+    p.add_argument("--root-dir", default=".", help="Project root used to resolve relative asset paths.")
+    p.add_argument(
+        "--recompute-embeddings",
+        action="store_true",
+        help="Ignore legacy manifest vectors and recompute from image files.",
+    )
     args = p.parse_args()
 
     return AssetIndexerConfig(
@@ -199,6 +250,9 @@ def parse_args() -> AssetIndexerConfig:
         chunks_file=Path(args.chunks),
         docs_file=Path(args.docs),
         recreate=args.recreate,
+        image_model=args.image_model,
+        root_dir=Path(args.root_dir),
+        recompute_embeddings=args.recompute_embeddings,
     )
 
 
